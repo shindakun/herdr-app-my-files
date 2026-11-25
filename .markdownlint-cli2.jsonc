@@ -1,0 +1,22 @@
+{
+  // markdownlint-cli2 configuration.
+  // Rule reference: https://github.com/DavidAnson/markdownlint/blob/main/doc/Rules.md
+  "config": {
+    "default": true,
+
+    // MD004: unordered list bullets use a dash.
+    "MD004": { "style": "dash" },
+
+    // MD013: line length. Prose is not wrapped.
+    "MD013": false,
+
+    // MD060: tables use the compact |---| separator row.
+    "MD060": false
+  },
+
+  "globs": ["**/*.md"],
+
+  "ignores": [
+    "node_modules/**"
+  ]
+}

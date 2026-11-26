@@ -11,7 +11,26 @@ const MD_EXT = new Set(["md", "markdown", "mdown", "mkd"]);
 const mdOn = () => shared(MD_KEY) !== false;
 
 // Tree paths are relative to the root; a link target outside the root stays absolute.
-const full = (root, path) => path.startsWith("/") ? path : `${root}/${path}`;
+// Absolute paths are "/x/y" or, on Windows, "C:/x/y" (link handling uses "/" only).
+const slash = p => p.replace(/\\/g, "/");
+const isAbsolute = p => p.startsWith("/") || /^[a-z]:[\\/]/i.test(p);
+const full = (root, path) => isAbsolute(path) ? path : `${root}/${path}`;
+
+// Joins an absolute folder and a relative path. ".." stops at the top of the drive.
+function joinAbsolute(dir, target) {
+  dir = slash(dir);
+  const drive = /^[a-z]:/i.test(dir) ? dir.slice(0, 2) : "";
+  const parts = normalize(`${dir.slice(drive.length)}/${target}`).split("/").filter(p => p !== "..");
+  return `${drive}/${parts.join("/")}`;
+}
+
+// The root-relative path for an absolute path inside the root, else the absolute path.
+function underRoot(root, abs) {
+  const r = slash(root).replace(/\/+$/, "");
+  const windows = /^[a-z]:/i.test(r);
+  const inside = windows ? abs.toLowerCase().startsWith(r.toLowerCase() + "/") : abs.startsWith(r + "/");
+  return inside ? abs.slice(r.length + 1) : abs;
+}
 
 function normalize(path) {
   const out = [];
@@ -21,6 +40,73 @@ function normalize(path) {
     else out.push(part);
   }
   return out.join("/");
+}
+
+// Wikilinks: [[Note]], [[Note|label]], [[Note#Heading]], ![[embed]]. The renderer
+// knows only Markdown links, so each one becomes a link relative to the shown file.
+const WIKI = /(!?)\[\[([^\[\]\n]+?)\]\]/g;
+const escLabel = s => s.replace(/[\[\]\\]/g, "\\$&");
+const encodePath = p => p.split("/").map(s => s === ".." ? s : encodeURIComponent(s)).join("/");
+
+// The path to `to` from the folder `fromDir`; both are relative to the root.
+function relative(fromDir, to) {
+  const a = fromDir ? fromDir.split("/") : [], b = to.split("/");
+  let i = 0;
+  while (i < a.length && i < b.length - 1 && a[i] === b[i]) i++;
+  return [...a.slice(i).map(() => ".."), ...b.slice(i)].join("/");
+}
+
+// files: paths relative to the root. Targets resolve as in Obsidian: next to
+// the shown file, then by vault path, then the shortest path with that name.
+function wikilinks(text, file, files) {
+  if (!text.includes("[[")) return text;
+  const absolute = isAbsolute(file);
+  const dir = file.includes("/") ? file.slice(0, file.lastIndexOf("/")) : "";
+  const exact = new Map(), byName = new Map();
+  for (const f of files) {
+    const lower = f.toLowerCase(), base = lower.slice(lower.lastIndexOf("/") + 1);
+    exact.set(lower, f);
+    if (!byName.has(base) || byName.get(base).length > f.length) byName.set(base, f);
+  }
+  const find = name => {
+    const lower = name.toLowerCase();
+    const here = exact.get(normalize(`${dir}/${name}`).toLowerCase());
+    if (here) return here;
+    if (!lower.includes("/")) return byName.get(lower);
+    const fromRoot = exact.get(normalize(name).toLowerCase());
+    if (fromRoot) return fromRoot;
+    let best;
+    for (const [l, f] of exact) if (l.endsWith("/" + lower) && (!best || f.length < best.length)) best = f;
+    return best;
+  };
+  const resolve = page => {
+    const withMd = /\.md$/i.test(page) ? page : `${page}.md`;
+    if (absolute) return withMd; // A file outside the root: look next to it only.
+    const found = find(page) ?? find(withMd);
+    return found ? relative(dir, found) : relative(dir, normalize(`${dir}/${withMd}`));
+  };
+  const convert = (_m, _bang, inner) => {
+    const bar = inner.indexOf("|");
+    const target = (bar < 0 ? inner : inner.slice(0, bar)).replace(/\\$/, "").trim();
+    const alias = bar < 0 ? "" : inner.slice(bar + 1).trim();
+    const hash = target.indexOf("#");
+    const page = hash < 0 ? target : target.slice(0, hash).trim();
+    const heading = hash < 0 ? "" : target.slice(hash + 1).replace(/^\^/, "").trim();
+    if (!page) return escLabel(alias || heading); // [[#Heading]]: this file.
+    const href = encodePath(resolve(page)) + (heading ? "#" + encodeURIComponent(heading) : "");
+    return `[${escLabel(alias || (heading ? `${page} > ${heading}` : page))}](${href})`;
+  };
+  let fence = null;
+  return text.split("\n").map(line => {
+    const m = line.match(/^ {0,3}(`{3,}|~{3,})/);
+    if (fence) {
+      if (m && m[1][0] === fence[0] && m[1].length >= fence.length) fence = null;
+      return line;
+    }
+    if (m) { fence = m[1]; return line; }
+    // Odd parts are inline code spans.
+    return line.split(/(`+[^`]*`+)/).map((part, i) => i % 2 ? part : part.replace(WIKI, convert)).join("");
+  }).join("\n");
 }
 
 // image() loads only from the app home, so a clicked image is copied there first.
@@ -273,13 +359,34 @@ export default class Files extends View {
         if (text.includes("\0")) { this.fileError = "Binary file · no text preview"; return; }
         const t = theme(), ext = path.includes(".") ? path.split(".").pop() : "txt";
         const shown = text.length > 400000 ? text.slice(0, 400000) + "\n… (file truncated)" : text;
-        if (MD_EXT.has(ext.toLowerCase())) this.markdown = shown;
+        if (MD_EXT.has(ext.toLowerCase())) {
+          const files = shown.includes("[[") ? await this.fileIndex(context) : [];
+          if (this.file !== path || !this.current(context)) return;
+          this.markdown = wikilinks(shown, path, files);
+        }
         this.code = EditorState.new({ language: LANG[ext] ?? ext, readonly: true, soft_wrap: wrapOn(),
           value: text.length > 400000 ? text.slice(0, 400000) + "\n… (file truncated)" : text,
           syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6 } });
       } catch { if (this.file === path && this.current(context)) this.fileError = "Cannot preview this file (binary, too large, or unreadable)"; }
       finally { cx.notify(); }
     });
+  }
+
+  // Files under the root, for wikilinks: Git's list (tracked and untracked, not
+  // ignored), else the folders loaded so far. Kept for 30 s per folder.
+  async fileIndex(context) {
+    const now = Date.now(), cached = this.index;
+    if (cached?.key === context.key && now - cached.at < 30000) return cached.files;
+    let files = [];
+    try {
+      const r = await exec("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], { cwd: context.cwd, on: context.on });
+      if (r.code === 0) files = [...new Set(r.stdout.split("\0").filter(Boolean))].slice(0, 50000);
+    } catch {}
+    if (!files.length) {
+      for (const [dir, entries] of this.entries) for (const e of entries) if (!e.dir) files.push(dir ? `${dir}/${e.name}` : e.name);
+    }
+    this.index = { key: context.key, at: now, files };
+    return files;
   }
 
   openLink(url, cx) {
@@ -291,16 +398,17 @@ export default class Files extends View {
     }
     let target = url.replace(/^file:\/\//i, "").replace(/[?#].*$/, "");
     try { target = decodeURIComponent(target); } catch {}
+    target = slash(target).replace(/^\/([a-z]:\/)/i, "$1"); // file:///C:/x gives /C:/x.
     if (!target) return; // In-page anchor.
     const root = this.root;
-    let path;
-    if (target.startsWith("/")) {
-      path = target.startsWith(root + "/") ? target.slice(root.length + 1) : target;
+    let abs;
+    if (isAbsolute(target)) {
+      abs = joinAbsolute(target, "");
     } else {
-      const base = this.file.startsWith("/") ? this.file : `${root}/${this.file}`;
-      const joined = "/" + normalize(base.split("/").slice(0, -1).join("/") + "/" + target);
-      path = joined.startsWith(root + "/") ? joined.slice(root.length + 1) : joined;
+      const base = slash(full(root, this.file));
+      abs = joinAbsolute(base.slice(0, base.lastIndexOf("/")), target);
     }
+    const path = underRoot(root, abs);
     (this.history ??= []).push(this.file);
     this.show(path, cx);
     this.linkFrom = url;

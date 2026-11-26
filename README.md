@@ -5,6 +5,7 @@ A Files panel for the [Herdr desktop app](https://github.com/herdrdev/herdr-app)
 - **Wrap**: a header button turns line wrap on or off for text files.
 - **Images**: PNG, JPEG, GIF, WebP, BMP, SVG, ICO and TIFF files show in the panel.
 - **Markdown**: Markdown files show rendered. The **Rendered** button switches to the source.
+- **Wikilinks**: `[[Note]]`, `[[Note|label]]`, `[[Note#Heading]]` and `![[file]]` show as links in rendered Markdown. A target resolves next to the file first, then by path, then by name anywhere under the folder. In a Git repo, the name search uses the repo's file list. Wikilinks in code stay as text.
 - **Links**: a file link in rendered Markdown opens the target in the panel. A web link opens in the browser. The **←** button goes back one file, then to the file list.
 
 ## Requirements

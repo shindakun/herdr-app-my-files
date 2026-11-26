@@ -56,9 +56,30 @@ function relative(fromDir, to) {
   return [...a.slice(i).map(() => ".."), ...b.slice(i)].join("/");
 }
 
-// files: paths relative to the root. Targets resolve as in Obsidian: next to
-// the shown file, then by vault path, then the shortest path with that name.
-function wikilinks(text, file, files) {
+// Obsidian aliases from a note's YAML frontmatter: `aliases: [A, "B"]`,
+// `aliases: A, B`, or a `- A` list on the next lines. `alias:` works too.
+function frontmatterAliases(text) {
+  const lines = text.replace(/^﻿/, "").split(/\r?\n/);
+  if (lines[0]?.trim() !== "---") return [];
+  const unquote = s => s.trim().replace(/^(["'])(.*)\1$/, "$2").trim();
+  // Comma-separated items; a quoted item keeps its commas.
+  const items = s => [...s.matchAll(/\s*(?:"([^"]*)"|'([^']*)'|([^,]+))/g)].map(m => (m[1] ?? m[2] ?? m[3]).trim());
+  const out = [];
+  for (let i = 1; i < lines.length && !/^(---|\.\.\.)\s*$/.test(lines[i]); i++) {
+    const m = lines[i].match(/^(aliases|alias)\s*:\s*(.*)$/i);
+    if (!m) continue;
+    const rest = m[2].trim();
+    if (rest.startsWith("[")) out.push(...items(rest.replace(/^\[|\]$/g, "")));
+    else if (rest) out.push(...items(rest));
+    else while (/^\s*-\s+/.test(lines[i + 1] ?? "")) out.push(unquote(lines[++i].replace(/^\s*-\s+/, "")));
+  }
+  return out.filter(Boolean);
+}
+
+// files: paths relative to the root. aliases: lowercase alias to path.
+// Targets resolve as in Obsidian: next to the shown file, then by vault path,
+// then the shortest path with that name, then a note's alias.
+function wikilinks(text, file, files, aliases = new Map()) {
   if (!text.includes("[[")) return text;
   const absolute = isAbsolute(file);
   const dir = file.includes("/") ? file.slice(0, file.lastIndexOf("/")) : "";
@@ -82,7 +103,7 @@ function wikilinks(text, file, files) {
   const resolve = page => {
     const withMd = /\.md$/i.test(page) ? page : `${page}.md`;
     if (absolute) return withMd; // A file outside the root: look next to it only.
-    const found = find(page) ?? find(withMd);
+    const found = find(page) ?? find(withMd) ?? aliases.get(page.toLowerCase());
     return found ? relative(dir, found) : relative(dir, normalize(`${dir}/${withMd}`));
   };
   const convert = (_m, _bang, inner) => {
@@ -360,9 +381,9 @@ export default class Files extends View {
         const t = theme(), ext = path.includes(".") ? path.split(".").pop() : "txt";
         const shown = text.length > 400000 ? text.slice(0, 400000) + "\n… (file truncated)" : text;
         if (MD_EXT.has(ext.toLowerCase())) {
-          const files = shown.includes("[[") ? await this.fileIndex(context) : [];
+          const index = shown.includes("[[") ? await this.fileIndex(context) : null;
           if (this.file !== path || !this.current(context)) return;
-          this.markdown = wikilinks(shown, path, files);
+          this.markdown = wikilinks(shown, path, index?.files ?? [], index?.aliases);
         }
         this.code = EditorState.new({ language: LANG[ext] ?? ext, readonly: true, soft_wrap: wrapOn(),
           value: text.length > 400000 ? text.slice(0, 400000) + "\n… (file truncated)" : text,
@@ -373,20 +394,39 @@ export default class Files extends View {
   }
 
   // Files under the root, for wikilinks: Git's list (tracked and untracked, not
-  // ignored), else the folders loaded so far. Kept for 30 s per folder.
+  // ignored), else the folders loaded so far. Aliases come from the frontmatter
+  // of notes that Git finds with an alias key (Git repos only).
+  // Kept for 30 s per folder.
   async fileIndex(context) {
     const now = Date.now(), cached = this.index;
-    if (cached?.key === context.key && now - cached.at < 30000) return cached.files;
+    if (cached?.key === context.key && now - cached.at < 30000) return cached;
+    const { cwd, on } = context;
     let files = [];
+    const aliases = new Map();
     try {
-      const r = await exec("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], { cwd: context.cwd, on: context.on });
+      const r = await exec("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], { cwd, on });
       if (r.code === 0) files = [...new Set(r.stdout.split("\0").filter(Boolean))].slice(0, 50000);
     } catch {}
-    if (!files.length) {
+    if (files.length) {
+      try {
+        const r = await exec("git", ["grep", "--untracked", "-l", "-z", "-i", "-E", "^alias(es)?[[:space:]]*:", "--", "*.md", "*.markdown"], { cwd, on });
+        const notes = r.code === 0 ? r.stdout.split("\0").filter(Boolean).slice(0, 1000) : [];
+        for (let i = 0; i < notes.length; i += 16) {
+          const batch = notes.slice(i, i + 16);
+          const texts = await Promise.all(batch.map(p => readTextFile(full(cwd, p), { on }).catch(() => null)));
+          batch.forEach((p, j) => {
+            for (const a of texts[j] ? frontmatterAliases(texts[j]) : []) {
+              const k = a.toLowerCase();
+              if (!aliases.has(k) || aliases.get(k).length > p.length) aliases.set(k, p);
+            }
+          });
+        }
+      } catch {}
+    } else {
       for (const [dir, entries] of this.entries) for (const e of entries) if (!e.dir) files.push(dir ? `${dir}/${e.name}` : e.name);
     }
-    this.index = { key: context.key, at: now, files };
-    return files;
+    this.index = { key: context.key, at: now, files, aliases };
+    return this.index;
   }
 
   openLink(url, cx) {

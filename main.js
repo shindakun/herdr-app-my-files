@@ -1,7 +1,7 @@
 // A lazy file browser for the focused pane's folder, with bounded read-only previews.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, TextView } from "gpui-base";
-import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, shared, setShared } from "herdr";
+import { spaces, panes, focused, exec, appHome, readTextFile, watchFolder, theme, settings, window, shared, setShared } from "herdr";
 
 const WRAP_KEY = "my-files.wrap";
 const wrapOn = () => shared(WRAP_KEY) !== false;
@@ -134,6 +134,24 @@ function wikilinks(text, file, files, aliases = new Map()) {
 const IMAGE_EXT = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "ico", "tif", "tiff"]);
 const CACHE = "cache/my-files"; // Not under mods/: a write there reloads the mod.
 let previewSeq = 0;
+// Windows has no sh; PowerShell does the copy there. Single quotes are doubled, as in directory().
+const isWindows = () => window()?.platform === "windows";
+const psq = s => "'" + s.replace(/['‘’‚‛]/g, "$&$&") + "'";
+const powershell = script => exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", script]);
+function clearPreviews() {
+  const dir = `${appHome()}/${CACHE}`;
+  const r = isWindows()
+    ? powershell(`Remove-Item -Path (Join-Path ${psq(dir)} 'preview-*') -Force -ErrorAction SilentlyContinue`)
+    : exec("sh", ["-c", 'rm -f "$1"/preview-*', "clear", dir]);
+  r.catch(() => {});
+}
+function copyPreview(src, name) {
+  const dir = `${appHome()}/${CACHE}`;
+  if (!isWindows()) return exec("sh", ["-c", 'mkdir -p "$1" && rm -f "$1"/preview-* && cp "$2" "$1/$3"', "copy", dir, src, name]);
+  return powershell(`$ErrorActionPreference = 'Stop'; $d = ${psq(dir)}; New-Item -ItemType Directory -Force -Path $d | Out-Null; ` +
+    `Remove-Item -Path (Join-Path $d 'preview-*') -Force -ErrorAction SilentlyContinue; ` +
+    `Copy-Item -LiteralPath ${psq(src)} -Destination (Join-Path $d ${psq(name)})`);
+}
 
 // The panels share data in one VM, but their host tasks belong to separate copies.
 const scans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
@@ -216,7 +234,7 @@ async function directory(path, on) {
 
 export default class Files extends View {
   init(_props, cx) {
-    exec("sh", ["-c", 'rm -f "$HOME/.config/herdr-app/' + CACHE + '"/preview-*']).catch(() => {});
+    clearPreviews();
     this.saved = new Map();
     this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {};
     this.refresh(cx);
@@ -367,7 +385,7 @@ export default class Files extends View {
     const hadImage = Boolean(this.imageAsset);
     this.linkFrom = null;
     this.code?.release(); this.code = null; this.file = path; this.fileError = null; this.imageAsset = null; this.markdown = null;
-    if (hadImage && !path) exec("sh", ["-c", 'rm -f "$HOME/.config/herdr-app/' + CACHE + '"/preview-*']).catch(() => {});
+    if (hadImage && !path) clearPreviews();
     if (!path || !cx) return;
     const context = this.context, root = this.root, on = this.on;
     const ext = path.includes(".") ? path.split(".").pop().toLowerCase() : "";
@@ -459,9 +477,8 @@ export default class Files extends View {
     if (on) { this.fileError = "Image preview works for files on this computer only"; cx.notify(); return; }
     cx.spawn(async cx => {
       try {
-        const home = (await exec("sh", ["-c", 'printf %s "$HOME"'])).stdout;
-        const dir = `${home}/.config/herdr-app/${CACHE}`, name = `preview-${++previewSeq}.${ext}`;
-        const r = await exec("sh", ["-c", 'mkdir -p "$1" && rm -f "$1"/preview-* && cp "$2" "$1/$3"', "copy", dir, full(root, path), name]);
+        const name = `preview-${++previewSeq}.${ext}`;
+        const r = await copyPreview(full(root, path), name);
         if (this.file !== path || !this.current(context)) return;
         if (r.code !== 0) { this.fileError = r.stderr.trim() || "Cannot read this image"; return; }
         this.imageAsset = `${CACHE}/${name}`;

@@ -12,7 +12,7 @@ A Files panel for the [Herdr desktop app](https://github.com/herdrdev/herdr-app)
 
 - herdr-app 0.1.18 or later.
 - The default app home, `~/.config/herdr-app`.
-- `sh` for image preview. Image preview works for local files only.
+- `sh` for image preview, or PowerShell on Windows. Image preview works for local files only.
 
 ## Install
 
